@@ -72,6 +72,10 @@ button{cursor:pointer;-webkit-tap-highlight-color:transparent}
 .row .b{min-width:0;display:grid;gap:4px}
 .row .txt{overflow-wrap:anywhere}
 .meta{font-size:12.5px;color:var(--muted)}
+b.ent{font-weight:700;color:var(--green-deep);cursor:pointer;text-decoration:underline;text-decoration-color:rgba(77,122,28,.35);text-underline-offset:2px}
+.counts{display:flex;gap:8px;flex-wrap:wrap}.counts span{background:var(--green-soft);border-radius:999px;padding:6px 12px;font-weight:700;font-size:13px}
+.sug{display:flex;gap:6px;flex-wrap:wrap}.sug button{border:1px solid var(--glass-edge);background:var(--green-soft);border-radius:999px;padding:6px 12px;font-weight:600;font-size:13px}
+.st{font-size:11px;font-weight:700;letter-spacing:.06em;border-radius:6px;padding:1px 6px;margin-right:6px}.st.OPEN{background:#fde8e6;color:#b42318}.st.DONE{background:var(--green-soft);color:var(--green-deep)}
 .thumb{width:100%;max-height:160px;object-fit:cover;border-radius:14px;border:1px solid var(--line)}
 .empty{color:var(--muted);text-align:center;padding:40px 10px}
 /* overlay */
@@ -114,6 +118,7 @@ textarea{min-height:100px;resize:vertical}
   <div id="app"><div class="loading">Loading…</div></div>
 </div>
 <div id="layer"></div>
+<script src="entities.js"></script>
 <script>
 /* Zeno's Logbook — talks only to its own server function. No database key lives in this app. */
 const API="https://ydqmumpytgrlceuinoqt.supabase.co/functions/v1/zenos-logbook-api?forceFunctionRegion=us-west-2";
@@ -244,11 +249,39 @@ function render(){
     <input class="search" id="q" type="search" placeholder="Search ${esc(T.name.toLowerCase())}…" value="${esc(q)}">
     ${list.length?Object.keys(groups).map(d=>`<div class="daygrp"><div class="dayh">${dayName(d)}</div>${groups[d].map(e=>`
       <button class="row" data-id="${e.id}"><span class="t">${hm(e.at)}</span><span class="b">
-        <span class="txt">${esc(e.txt)}</span>${e.photo?`<img class="thumb" src="${esc(e.photo)}" alt="" loading="lazy">`:""}
+        <span class="txt">${LBEnt.html(e.txt,S.fixes)}</span>${e.photo?`<img class="thumb" src="${esc(e.photo)}" alt="" loading="lazy">`:""}
         <span class="meta">${esc(e.who)}${e.amount!=null?" · "+money(e.amount):""}${e.edited?" · edited":""}${e.comments.length?" · "+e.comments.length+(e.comments.length==1?" comment":" comments"):""}</span></span></button>`).join("")}</div>`).join("")
     :`<div class="empty">${s?"Nothing matches.":"Nothing written in "+esc(T.name)+" yet.<br>Tap “+ Add entry” to write the first one."}</div>`}</section>`;
   const qi=document.getElementById("q");qi.oninput=()=>{q=qi.value;const p=qi.selectionStart;render();const n=document.getElementById("q");n.focus();n.setSelectionRange(p,p)};
 }
+
+/* ---------- 1.4: one page per name (person, equipment, date) ---------- */
+function openName(key,shown){
+  const fx=(S.fixes||[]).find(f=>f.key===key), P=LBEnt.page(key,S.entries,S.fixes), nm=fx?fx.name:shown;
+  const kindWord={name:"Name",eq:"Equipment",date:"Date"}[P.kind];
+  const when=iso=>new Date(iso).toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"});
+  const c=P.counts, chips=[`<span>${c.total} ${c.total==1?"entry":"entries"}</span>`];
+  if(P.kind==="name")chips.push(`<span>${c.absences} absence${c.absences==1?"":"s"}</span>`);
+  if(P.kind==="eq")chips.push(`<span>${c.open} open</span>`,`<span>${c.breakdowns} breakdown${c.breakdowns==1?"":"s"}</span>`);
+  pane(`<h3>${esc(nm)}<button class="x" aria-label="Close">×</button></h3>
+    <div class="meta">${kindWord} · every entry that mentions it, newest first</div>
+    <div class="counts">${chips.join("")}</div>
+    ${P.hits.length?P.hits.map(e=>{const st=LBEnt.status(e.txt);return `<button class="row" data-id="${e.id}" style="grid-template-columns:1fr"><span class="b"><span class="meta">${st?`<span class="st ${st}">${st}</span>`:""}${when(e.at)} · ${esc(topic(e.topic).name)} · ${esc(e.who)}</span><span class="txt">${LBEnt.html(e.txt.replace(/^\s*(OPEN|DONE)\s*\n?/i,""),S.fixes)}</span></span></button>`}).join(""):`<div class="empty">Nothing mentions it any more.</div>`}
+    <div><div class="lbl">Also called</div><div class="meta" id="als">${esc(((fx&&fx.aliases)||[]).join(", ")||"nothing yet")}</div>
+    <input class="field" id="alIn" maxlength="60" placeholder="Add another way to call it (e.g. electrician)" style="margin-top:8px"></div>
+    <div class="mine"><button class="secondary" id="alAdd" disabled>Add name</button><button class="secondary" id="nmHide">This is not a name</button></div>`);
+  const inp=document.getElementById("alIn");inp.oninput=()=>document.getElementById("alAdd").disabled=inp.value.trim().length<3;
+  const save=async(btn,data,msg)=>{if(await send(btn,"entity_save",{key,fallbackName:nm,...data},msg)){openName(key,nm)}};
+  document.getElementById("alAdd").onclick=ev=>save(ev.target,{aliases:[...((fx&&fx.aliases)||[]),inp.value.trim()]},"Saved");
+  document.getElementById("nmHide").onclick=async ev=>{const b=ev.target;if(!b.dataset.sure){b.dataset.sure="1";b.textContent="Tap again: hide it";b.classList.add("danger");return}
+    if(await send(b,"entity_save",{key,fallbackName:nm,hidden:true},"Hidden")){closePane();render()}};
+}
+/* suggestions while writing: «refrig…» → tap «refrigeration guy Greg» */
+function wireSuggest(ta){
+  const box=document.createElement("div");box.className="sug";ta.insertAdjacentElement("afterend",box);
+  ta.addEventListener("input",()=>{const m=/([A-Za-z]{3,})$/.exec(ta.value.slice(0,ta.selectionStart));box.innerHTML="";if(!m)return;
+    LBEnt.suggest(m[1],S.fixes).slice(0,3).forEach(s=>{const b=document.createElement("button");b.type="button";b.textContent=s.label;
+      b.onclick=()=>{const p=ta.selectionStart,before=ta.value.slice(0,p).replace(/[A-Za-z]{3,}$/,"")+s.label+" ";ta.value=before+ta.value.slice(p);ta.focus();ta.setSelectionRange(before.length,before.length);box.innerHTML="";ta.dispatchEvent(new Event("input"))};box.appendChild(b)})})}
 function pane(html){document.getElementById("layer").innerHTML=`<div class="scrim" id="scrim"><div class="pane" role="dialog" aria-modal="true">${html}</div></div>`;
   document.getElementById("scrim").addEventListener("click",e=>{if(e.target.id==="scrim"||e.target.closest(".x"))closePane()})}
 function closePane(){document.getElementById("layer").innerHTML=""}
@@ -262,7 +295,7 @@ function addEntry(){const T=topic(tab);let photo=null;
     ${T.amount?`<div><div class="lbl">Amount $ (optional)</div><input class="field" id="amt" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0.00"></div>`:""}
     <label class="file"><input type="file" id="photo" accept="image/*"><span id="fileT">Add a photo (optional)</span></label>
     <button class="primary" id="save" disabled>Save</button>`);
-  const tx=document.getElementById("txt");tx.focus();tx.oninput=()=>document.getElementById("save").disabled=!tx.value.trim();
+  const tx=document.getElementById("txt");tx.focus();tx.oninput=()=>document.getElementById("save").disabled=!tx.value.trim();wireSuggest(tx);
   document.getElementById("photo").onchange=e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>{const img=new Image();img.onload=()=>{
     const s=Math.min(1,1200/Math.max(img.width,img.height));const cv=document.createElement("canvas");cv.width=Math.round(img.width*s);cv.height=Math.round(img.height*s);cv.getContext("2d").drawImage(img,0,0,cv.width,cv.height);
     photo=cv.toDataURL("image/jpeg",.75);document.getElementById("fileT").textContent="Photo added ✓"};img.src=r.result};r.readAsDataURL(f)};
@@ -272,7 +305,7 @@ function addEntry(){const T=topic(tab);let photo=null;
 function openEntry(eid){const e=S.entries.find(x=>x.id===eid);if(!e)return;
   const when=iso=>new Date(iso).toLocaleDateString("en-US",{month:"short",day:"numeric"})+", "+hm(iso);
   pane(`<h3>${esc(topic(e.topic).name)}<button class="x" aria-label="Close">×</button></h3>
-    <div class="big">${esc(e.txt)}</div>${e.photo?`<img class="thumb" style="max-height:340px" src="${esc(e.photo)}" alt="">`:""}
+    <div class="big">${LBEnt.html(e.txt,S.fixes)}</div>${e.photo?`<img class="thumb" style="max-height:340px" src="${esc(e.photo)}" alt="">`:""}
     <div class="meta">${esc(e.who)} · ${when(e.at)}${e.amount!=null?" · "+money(e.amount):""}${e.edited?" · edited "+when(e.edited):""}</div>
     ${e.mine?`<div class="mine"><button class="secondary" id="eEdit">Edit</button><button class="secondary" id="eDel">Delete</button></div>`:""}
     <div><div class="lbl">Comments</div><div class="comments">${e.comments.length?e.comments.map(c=>`<div class="cm">${esc(c.txt)}<small>${esc(c.who)} · ${when(c.at)}</small></div>`).join(""):`<div class="meta">No comments yet.</div>`}</div></div>
@@ -311,10 +344,11 @@ function account(){if(!S)return;pane(`<h3>${esc(S.me)}<button class="x" aria-lab
   document.getElementById("chg").onclick=()=>{S=null;choosePin("",false)};
   document.getElementById("out").onclick=async()=>{closePane();S=null;document.getElementById("whoBtn").hidden=true;document.getElementById("app").innerHTML=`<div class="loading">Signing out…</div>`;try{await call("logout")}catch(e){}setToken("");showLogin()}}
 document.addEventListener("click",e=>{
-  if(e.target.closest("#layer"))return;
+  if(e.target.closest("#layer")){const en=e.target.closest("b.ent");if(en)openName(en.dataset.e,en.textContent);return}
   const ear=e.target.closest(".ear[data-k]");if(ear){tab=ear.dataset.k;q="";render();return}
   if(e.target.closest("#addTopic"))return addTopic();
   if(e.target.closest("#addBtn"))return addEntry();
+  const en=e.target.closest("b.ent");if(en)return openName(en.dataset.e,en.textContent);
   const r=e.target.closest(".row");if(r)return openEntry(r.dataset.id);
   if(e.target.id==="whoBtn")return account();
 });
