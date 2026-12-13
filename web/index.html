@@ -282,8 +282,11 @@ function openName(key,shown){
 /* suggestions while writing: «refrig…» → tap «refrigeration guy Greg» */
 function wireSuggest(ta){
   const box=document.createElement("div");box.className="sug";ta.insertAdjacentElement("afterend",box);
-  ta.addEventListener("input",()=>{const m=/([A-Za-z]{3,})$/.exec(ta.value.slice(0,ta.selectionStart));box.innerHTML="";if(!m)return;
-    LBEnt.suggest(m[1],S.fixes).slice(0,3).forEach(s=>{const b=document.createElement("button");b.type="button";b.textContent=s.label;
+  ta.addEventListener("input",()=>{const m=/([A-Za-z]{3,})$/.exec(ta.value.slice(0,ta.selectionStart));box.innerHTML="";
+    const done=/(^|[^A-Za-z])([A-Z][a-z]{3,})[\s,.;:!?]$/.exec(ta.value.slice(0,ta.selectionStart));
+    if(done)LBEnt.didYouMean(done[2],S.entries,S.fixes).forEach(n=>{const b=document.createElement("button");b.type="button";b.textContent="Did you mean "+n+"?";
+      b.onclick=()=>{const p=ta.selectionStart,head=ta.value.slice(0,p),i=head.lastIndexOf(done[2]);ta.value=head.slice(0,i)+n+head.slice(i+done[2].length)+ta.value.slice(p);ta.focus();const q=i+n.length+1;ta.setSelectionRange(q,q);box.innerHTML="";ta.dispatchEvent(new Event("input"))};box.appendChild(b)});
+    (m?LBEnt.suggest(m[1],S.fixes):[]).slice(0,3).forEach(s=>{const b=document.createElement("button");b.type="button";b.textContent=s.label;
       b.onclick=()=>{const p=ta.selectionStart,before=ta.value.slice(0,p).replace(/[A-Za-z]{3,}$/,"")+s.label+" ";ta.value=before+ta.value.slice(p);ta.focus();ta.setSelectionRange(before.length,before.length);box.innerHTML="";ta.dispatchEvent(new Event("input"))};box.appendChild(b)})})}
 function pane(html){document.getElementById("layer").innerHTML=`<div class="scrim" id="scrim"><div class="pane" role="dialog" aria-modal="true">${html}</div></div>`;
   document.getElementById("scrim").addEventListener("click",e=>{if(e.target.id==="scrim"||e.target.closest(".x"))closePane()})}

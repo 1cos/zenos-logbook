@@ -130,6 +130,24 @@
     const w = norm(word); if (w.length < 3) return [];
     return (fixes || []).filter(f => !f.hidden && ((f.aliases || []).some(a => norm(a).startsWith(w)) || norm(f.name).startsWith(w))).map(f => ({ key: f.key, name: f.name, label: (f.aliases && f.aliases[0] ? f.aliases[0] + " " : "") + f.name }));
   }
-  G.LBEnt = { scan, mentions, html, page, suggest, resolver, norm, status };
+  // 1.4.4: «Did you mean…?» — a capitalised word you just finished typing that is NOT a known name but is almost the same as one (Krister → Krystal)
+  let _known = null, _knownN = -1;
+  function knownNames(entries, fixes) {
+    if (_known && _knownN === entries.length + ":" + (fixes || []).length) return _known;
+    const R = resolver(fixes), m = new Map();
+    (fixes || []).forEach(f => { if (f.kind === "name" && !f.hidden) { m.set(norm(f.name), f.name); (f.aliases || []).forEach(a => m.set(norm(a), f.name)) } });
+    entries.forEach(e => mentions(e.txt, fixes, R).forEach(x => { if (x.kind === "name" && !m.has(norm(x.name))) m.set(norm(x.name), x.name) }));
+    _known = m; _knownN = entries.length + ":" + (fixes || []).length; return m;
+  }
+  function lev(a, b) { const d = Array.from({ length: a.length + 1 }, (_, i) => [i]); for (let j = 1; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); return d[a.length][b.length] }
+  function didYouMean(word, entries, fixes) {
+    const w = norm(word); if (w.length < 4 || COMMON.has(w) || MONTHS.includes(w) || DAYS.includes(w)) return [];
+    const known = knownNames(entries, fixes); if (known.has(w)) return [];
+    const max = w.length >= 7 ? 2 : 1, out = [];
+    known.forEach((name, k) => { if (k[0] === w[0] && Math.abs(k.length - w.length) <= Math.max(max, 1)) { const l = lev(k, w); if (l <= max || (w.length >= 7 && k.length >= 7 && k.slice(0, 2) === w.slice(0, 2) && l <= 3)) out.push(name) } });
+    return [...new Set(out)].slice(0, 2);
+  }
+  G.LBEnt = { didYouMean, scan, mentions, html, page, suggest, resolver, norm, status };
   if (typeof module !== "undefined") module.exports = G.LBEnt;
 })(typeof window !== "undefined" ? window : globalThis);
