@@ -13,7 +13,7 @@
     "stove", "range", "warmer", "heat lamp", "saladette", "printer", "compressor", "bathroom", "restroom", "toilet", "sink", "drain", "dish machine", "hot box", "salamander", "panini press", "blender", "scale", "ac unit", "ac units"];
   const MODSTOP = new Set(("the a an and or of in on at to for from by with new old big small little main double door two three one our their his her this that is are was were has have had still also then " +
     "chef broken old repaired replaced fixed dead hot cold").split(" "));
-  const ABSENT = /\b(absent|absence|out sick|called (in|out)|no[- ]?show|didn'?t (come|show)|not coming|day off|sick|resigned|quit)\b/i;
+  const ABSENT = /\b(absent|absence|out sick|called (in|out)|no[- ]?show|didn'?t (come|show)|not coming in|not coming|staying home|out on rest|on rest|day off|sick)\b/i;
   const BREAK = /\b(broke|broken|not working|stopped working|doesn'?t work|won'?t|will not|out of order|burnt|burned|leak|tripped|error|repair|not keeping|fault|melted)\b/i;
   const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const norm = s => s.toLowerCase().replace(/[’']s\b/g, "").replace(/[^a-z0-9/ -]/g, " ").replace(/\s+/g, " ").trim();
@@ -77,13 +77,36 @@
     let o = "", p = 0; ms.forEach(x => { o += escf(text.slice(p, x.start)) + '<b class="ent" data-e="' + escf(x.key) + '">' + escf(text.slice(x.start, x.end)) + "</b>"; p = x.end });
     return o + escf(text.slice(p));
   }
+  // 1.4.1: episodes = sentences in the text that say it (absence words / breakdown words), each with the date written next to it.
+  // We count what is WRITTEN, not entries: one entry can hold several episodes. Days are never invented: an episode without a date uses the entry's date and says so.
+  function episodes(hit, key, re, fixes, R) {
+    const out = [], seen = new Set();
+    hit.forEach(e => {
+      const body = String(e.txt).replace(/^\s*(OPEN|DONE)\s*\n?/i, "");
+      let subject = null;                                            // who the sentence is about: the first name in it, else the one before ("She is out…")
+      body.split(/\n+/).forEach(par => {
+        const lead = scan(par.slice(0, 40)).find(x => x.kind === "date");
+        par.split(/(?<=[.!?])\s+/).forEach(sen => {
+          const ms = mentions(sen, fixes, R), who = ms.find(m => m.kind === key.split(":")[0]);
+          if (key.startsWith("name:")) { const first = ms.find(m => m.kind === "name"); if (first) subject = first.key }
+          if (!re.test(sen)) return;
+          if (key.startsWith("name:") ? subject !== key : !ms.some(m => m.key === key)) return;
+          const d = scan(sen).find(x => x.kind === "date") || lead;
+          const label = d ? d.name : null, id = (label || e.id) + "|" + sen.slice(0, 40);
+          if (seen.has(id)) return; seen.add(id);
+          out.push({ date: label, entryDate: e.at, text: sen.trim().slice(0, 140), until: !!d && /\buntil\b/i.test(sen) });
+        });
+      });
+    });
+    return out;
+  }
   // the page of one entity: entries that mention it, newest first, with the counts
   function page(key, entries, fixes) {
     const R = resolver(fixes), hits = entries.filter(e => mentions(e.txt, fixes, R).some(m => m.key === key)).sort((a, b) => b.at.localeCompare(a.at));
-    const kind = key.split(":")[0], c = { total: hits.length };
-    if (kind === "name") c.absences = hits.filter(e => ABSENT.test(e.txt)).length;
-    if (kind === "eq") { c.open = hits.filter(e => status(e.txt) === "OPEN").length; c.breakdowns = hits.filter(e => BREAK.test(e.txt)).length }
-    return { hits, counts: c, kind };
+    const kind = key.split(":")[0], c = { total: hits.length }, ep = [];
+    if (kind === "name") { const x = episodes(hits, key, ABSENT, fixes, R); c.absences = x.length; ep.push(...x) }
+    if (kind === "eq") { c.open = hits.filter(e => status(e.txt) === "OPEN").length; const x = episodes(hits, key, BREAK, fixes, R); c.breakdowns = x.length; ep.push(...x) }
+    return { hits, counts: c, kind, episodes: ep };
   }
   // suggestions while writing: alias or role word → the name it stands for
   function suggest(word, fixes) {
