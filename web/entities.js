@@ -14,6 +14,7 @@
   const MODSTOP = new Set(("the a an and or of in on at to for from by with new old big small little main double door two three one our their his her this that is are was were has have had still also then " +
     "chef broken old repaired replaced fixed dead hot cold").split(" "));
   const ABSENT = /\b(absent|absence|out sick|called (in|out)|no[- ]?show|didn'?t (come|show)|not coming in|not coming|staying home|out on rest|on rest|day off|sick)\b/i;
+  const HEALTH = /\b(ER|emergency room|hospital|doctor|injur\w*|sprain\w*|fracture\w*|medical|urgent care|dizzy|nauseous|fever)\b/;
   const BREAK = /\b(broke|broken|not working|stopped working|doesn'?t work|won'?t|will not|out of order|burnt|burned|leak|tripped|error|repair|not keeping|fault|melted)\b/i;
   const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const norm = s => s.toLowerCase().replace(/[’']s\b/g, "").replace(/[^a-z0-9/ -]/g, " ").replace(/\s+/g, " ").trim();
@@ -79,7 +80,7 @@
   }
   // 1.4.1: episodes = sentences in the text that say it (absence words / breakdown words), each with the date written next to it.
   // We count what is WRITTEN, not entries: one entry can hold several episodes. Days are never invented: an episode without a date uses the entry's date and says so.
-  function episodes(hit, key, re, fixes, R) {
+  function episodes(hit, key, re, fixes, R, re2) {
     const out = [], seen = new Set();
     hit.forEach(e => {
       const body = String(e.txt).replace(/^\s*(OPEN|DONE)\s*\n?/i, "");
@@ -89,12 +90,13 @@
         par.split(/(?<=[.!?])\s+/).forEach(sen => {
           const ms = mentions(sen, fixes, R), who = ms.find(m => m.kind === key.split(":")[0]);
           if (key.startsWith("name:")) { const first = ms.find(m => m.kind === "name"); if (first) subject = first.key }
-          if (!re.test(sen)) return;
+          const type = re.test(sen) ? "main" : (re2 && re2.test(sen) ? "health" : null);
+          if (!type) return;
           if (key.startsWith("name:") ? subject !== key : !ms.some(m => m.key === key)) return;
-          const d = scan(sen).find(x => x.kind === "date") || lead;
+          const d = scan(sen.replace(/^\s*[A-Za-z]+\.?\s+\d{1,2}\s+update:\s*/i, "")).find(x => x.kind === "date") || lead;   // «December 10 update:» is the label, not the date of the event
           const label = d ? d.name : null, id = (label || e.id) + "|" + sen.slice(0, 40);
           if (seen.has(id)) return; seen.add(id);
-          out.push({ date: label, entryDate: e.at, text: sen.trim().slice(0, 140), until: !!d && /\buntil\b/i.test(sen) });
+          out.push({ type, date: label, entryDate: e.at, text: sen.trim().slice(0, 140), until: !!d && /\buntil\b/i.test(sen) });
         });
       });
     });
@@ -104,7 +106,7 @@
   function page(key, entries, fixes) {
     const R = resolver(fixes), hits = entries.filter(e => mentions(e.txt, fixes, R).some(m => m.key === key)).sort((a, b) => b.at.localeCompare(a.at));
     const kind = key.split(":")[0], c = { total: hits.length }, ep = [];
-    if (kind === "name") { const x = episodes(hits, key, ABSENT, fixes, R); c.absences = x.length; ep.push(...x) }
+    if (kind === "name") { const x = episodes(hits, key, ABSENT, fixes, R, HEALTH); c.absences = x.filter(y => y.type === "main").length; c.health = x.filter(y => y.type === "health").length; ep.push(...x) }
     if (kind === "eq") { c.open = hits.filter(e => status(e.txt) === "OPEN").length; const x = episodes(hits, key, BREAK, fixes, R); c.breakdowns = x.length; ep.push(...x) }
     return { hits, counts: c, kind, episodes: ep };
   }

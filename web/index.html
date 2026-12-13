@@ -261,9 +261,9 @@ function openName(key,shown){
   const kindWord={name:"Name",eq:"Equipment",date:"Date"}[P.kind];
   const when=iso=>new Date(iso).toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"});
   const c=P.counts, chips=[`<span>${c.total} ${c.total==1?"entry":"entries"}</span>`];
-  if(P.kind==="name")chips.push(`<span>${c.absences} absence${c.absences==1?"":"s"} written</span>`);
+  if(P.kind==="name")chips.push(`<span>${c.absences} absence${c.absences==1?"":"s"} written</span>`);if(c.health)chips.push(`<span>${c.health} health event${c.health==1?"":"s"} (injury, ER…)</span>`);
   if(P.kind==="eq")chips.push(`<span>${c.open} open</span>`,`<span>${c.breakdowns} breakdown${c.breakdowns==1?"":"s"} written</span>`);
-  const epHtml=P.episodes.length?`<div><div class="lbl">${P.kind==="name"?"Absences found in the text":"Breakdowns found in the text"}</div>${P.episodes.map(x=>`<div class="meta" style="margin-bottom:4px"><b>${esc(x.date?(x.until?"until ":"")+x.date:"no date written")}</b> · ${esc(x.text)}</div>`).join("")}<div class="meta">Counted from what is written, one per dated sentence. Days off are not added up when the text does not say them.</div></div>`:"";
+  const epHtml=P.episodes.length?`<div><div class="lbl">${P.kind==="name"?"Absences and health events found in the text":"Breakdowns found in the text"}</div>${P.episodes.map(x=>`<div class="meta" style="margin-bottom:4px"><b>${esc(x.date?(x.until?"until ":"")+x.date:"no date written")}</b> · ${x.type==="health"?"🩺 ":""}${esc(x.text)}</div>`).join("")}<div class="meta">Counted from what is written, one per dated sentence. Days off are not added up when the text does not say them.</div></div>`:"";
   pane(`<h3>${esc(nm)}<button class="x" aria-label="Close">×</button></h3>
     <div class="meta">${kindWord} · every entry that mentions it, newest first</div>
     <div class="counts">${chips.join("")}</div>${epHtml}
