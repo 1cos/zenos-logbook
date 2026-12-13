@@ -260,13 +260,15 @@ function openName(key,shown){
   const fx=(S.fixes||[]).find(f=>f.key===key), P=LBEnt.page(key,S.entries,S.fixes), nm=fx?fx.name:shown;
   const kindWord={name:"Name",eq:"Equipment",date:"Date"}[P.kind];
   const when=iso=>new Date(iso).toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"});
-  const c=P.counts, chips=[`<span>${c.total} ${c.total==1?"entry":"entries"}</span>`];
-  if(P.kind==="name")chips.push(`<span>${c.absences} absence${c.absences==1?"":"s"} written</span>`);if(c.health)chips.push(`<span>${c.health} health event${c.health==1?"":"s"} (injury, ER…)</span>`);
-  if(P.kind==="eq")chips.push(`<span>${c.open} open</span>`,`<span>${c.breakdowns} breakdown${c.breakdowns==1?"":"s"} written</span>`);
-  const epHtml=P.episodes.length?`<div><div class="lbl">${P.kind==="name"?"Absences and health events found in the text":"Breakdowns found in the text"}</div>${P.episodes.map(x=>`<div class="meta" style="margin-bottom:4px"><b>${esc(x.date?(x.until?"until ":"")+x.date:"no date written")}</b> · ${x.type==="health"?"🩺 ":""}${esc(x.text)}</div>`).join("")}<div class="meta">Counted from what is written, one per dated sentence. Days off are not added up when the text does not say them.</div></div>`:"";
+  const c=P.counts, chips=[`<span>${c.events} event${c.events==1?"":"s"}</span>`,`<span>${c.total} ${c.total==1?"entry":"entries"}</span>`];
+  if(P.kind==="eq"&&c.open)chips.push(`<span>${c.open} open</span>`);
+  const tagTxt={absence:"absence",health:"🩺 health",breakdown:"🔧 breakdown"};
+  const epHtml=P.events.length?`<div><div class="lbl">History</div>${P.events.map(x=>`<button class="row" data-id="${x.entry}" style="grid-template-columns:1fr;padding:9px 0"><span class="b"><span class="meta"><b>${esc(x.date?(x.until?"until ":"")+x.date:"entry of "+when(x.entryAt))}</b>${x.tags.map(t=>` · ${tagTxt[t]}`).join("")}</span><span class="txt">${LBEnt.html(x.text,S.fixes)}</span></span></button>`).join("")}<div class="meta">Every dated event the entries tell about it, newest first. Tap one to open its entry.</div></div>`:"";
   pane(`<h3>${esc(nm)}<button class="x" aria-label="Close">×</button></h3>
-    <div class="meta">${kindWord} · every entry that mentions it, newest first</div>
-    <div class="counts">${chips.join("")}</div>${epHtml}
+    <div class="meta">${kindWord} · its history</div>
+    <div class="counts">${chips.join("")}</div>
+    ${epHtml}
+    <div class="lbl">Entries that mention it</div>
     ${P.hits.length?P.hits.map(e=>{const st=LBEnt.status(e.txt);return `<button class="row" data-id="${e.id}" style="grid-template-columns:1fr"><span class="b"><span class="meta">${st?`<span class="st ${st}">${st}</span>`:""}${when(e.at)} · ${esc(topic(e.topic).name)} · ${esc(e.who)}</span><span class="txt">${LBEnt.html(e.txt.replace(/^\s*(OPEN|DONE)\s*\n?/i,""),S.fixes)}</span></span></button>`}).join(""):`<div class="empty">Nothing mentions it any more.</div>`}
     <div><div class="lbl">Also called</div><div class="meta" id="als">${esc(((fx&&fx.aliases)||[]).join(", ")||"nothing yet")}</div>
     <input class="field" id="alIn" maxlength="60" placeholder="Add another way to call it (e.g. electrician)" style="margin-top:8px"></div>

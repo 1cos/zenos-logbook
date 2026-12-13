@@ -78,37 +78,52 @@
     let o = "", p = 0; ms.forEach(x => { o += escf(text.slice(p, x.start)) + '<b class="ent" data-e="' + escf(x.key) + '">' + escf(text.slice(x.start, x.end)) + "</b>"; p = x.end });
     return o + escf(text.slice(p));
   }
-  // 1.4.1: episodes = sentences in the text that say it (absence words / breakdown words), each with the date written next to it.
-  // We count what is WRITTEN, not entries: one entry can hold several episodes. Days are never invented: an episode without a date uses the entry's date and says so.
-  function episodes(hit, key, re, fixes, R, re2) {
-    const out = [], seen = new Set();
+  // 1.4.3 (Max 12/12): the page of a name is its HISTORY: every dated event the entries tell about it (not only absences or breakdowns).
+  // An event = a sentence about it; «she/it» sentences belong to the last name written before. Date = the one written in the sentence, else the paragraph's
+  // («December 1 update:»), else the entry's own date (flagged). Tags (absence / health / breakdown) are only hints, never the reason a sentence is shown.
+  const MON = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
+  const PRON = /^\s*(she|he|it|they|her|his|its|their|this|that)\b/i;
+  function isoOf(label, entryAt) {            // «dec 4» + the entry's date → a full date (year taken from the entry; a later month means the year before)
+    const m = /^(\w{3}) (\d{1,2})$/.exec(label || ""); const at = new Date(entryAt); if (!m) return at.toISOString();
+    let y = at.getUTCFullYear(); const mo = MON.indexOf(m[1]); if (mo > at.getUTCMonth() + 1) y--;
+    return new Date(Date.UTC(y, mo, Number(m[2]), 12)).toISOString();
+  }
+  function events(hit, key, fixes, R) {
+    const kind = key.split(":")[0], out = [], seen = new Set();
+    const SHE = /^\s*(she|he|her|his|they|their)\b/i, IT = /^\s*(it|its)\b/i;
     hit.forEach(e => {
       const body = String(e.txt).replace(/^\s*(OPEN|DONE)\s*\n?/i, "");
-      let subject = null;                                            // who the sentence is about: the first name in it, else the one before ("She is out…")
+      let lastName = null, lastEq = null, lastSubj = null;
       body.split(/\n+/).forEach(par => {
         const lead = scan(par.slice(0, 40)).find(x => x.kind === "date");
+        let cur = lead || null;                                       // an undated sentence takes the date of the one before it in the same paragraph
         par.split(/(?<=[.!?])\s+/).forEach(sen => {
-          const ms = mentions(sen, fixes, R), who = ms.find(m => m.kind === key.split(":")[0]);
-          if (key.startsWith("name:")) { const first = ms.find(m => m.kind === "name"); if (first) subject = first.key }
-          const type = re.test(sen) ? "main" : (re2 && re2.test(sen) ? "health" : null);
-          if (!type) return;
-          if (key.startsWith("name:") ? subject !== key : !ms.some(m => m.key === key)) return;
-          const d = scan(sen.replace(/^\s*[A-Za-z]+\.?\s+\d{1,2}\s+update:\s*/i, "")).find(x => x.kind === "date") || lead;   // «December 10 update:» is the label, not the date of the event
-          const label = d ? d.name : null, id = (label || e.id) + "|" + sen.slice(0, 40);
+          const ms = mentions(sen, fixes, R).filter(m => m.kind !== "date");
+          let who = null;
+          if (SHE.test(sen)) who = lastName; else if (IT.test(sen)) who = lastEq; else if (/^\s*(this|that)\b/i.test(sen)) who = lastSubj;
+          else if (!ms.length) who = lastSubj;
+          else { who = ms[0].key; lastSubj = ms[0].key; const n = ms.find(m => m.kind === "name"), q = ms.find(m => m.kind === "eq"); if (n) lastName = n.key; if (q) lastEq = q.key }
+          const about = ms.some(m => m.key === key) || who === key;
+          const clean = sen.replace(/^\s*[A-Za-z]+\.?\s+\d{1,2}\s+update:\s*/i, "");
+          const own = scan(clean).find(x => x.kind === "date" && x.key !== key);
+          if (own) cur = own;
+          if (!about) return;
+          const d = own || cur, label = d ? d.name : null, id = e.id + "|" + sen.slice(0, 50);
           if (seen.has(id)) return; seen.add(id);
-          out.push({ type, date: label, entryDate: e.at, text: sen.trim().slice(0, 140), until: !!d && /\buntil\b/i.test(sen) });
+          const tags = []; if (ABSENT.test(sen)) tags.push("absence"); if (HEALTH.test(sen)) tags.push("health"); if (BREAK.test(sen)) tags.push("breakdown");
+          out.push({ entry: e.id, entryAt: e.at, date: label, dated: !!d, when: isoOf(label, e.at), until: !!own && /\buntil\b/i.test(sen), text: sen.trim().slice(0, 220), tags });
         });
       });
     });
-    return out;
+    return out.sort((a, b) => b.when.localeCompare(a.when));
   }
-  // the page of one entity: entries that mention it, newest first, with the counts
+  // the page of one entity: its entries and its history of events
   function page(key, entries, fixes) {
     const R = resolver(fixes), hits = entries.filter(e => mentions(e.txt, fixes, R).some(m => m.key === key)).sort((a, b) => b.at.localeCompare(a.at));
-    const kind = key.split(":")[0], c = { total: hits.length }, ep = [];
-    if (kind === "name") { const x = episodes(hits, key, ABSENT, fixes, R, HEALTH); c.absences = x.filter(y => y.type === "main").length; c.health = x.filter(y => y.type === "health").length; ep.push(...x) }
-    if (kind === "eq") { c.open = hits.filter(e => status(e.txt) === "OPEN").length; const x = episodes(hits, key, BREAK, fixes, R); c.breakdowns = x.length; ep.push(...x) }
-    return { hits, counts: c, kind, episodes: ep };
+    const kind = key.split(":")[0], ev = events(hits, key, fixes, R);
+    const c = { total: hits.length, events: ev.length, absences: ev.filter(x => x.tags.includes("absence")).length, health: ev.filter(x => x.tags.includes("health")).length, breakdowns: ev.filter(x => x.tags.includes("breakdown")).length };
+    if (kind === "eq") c.open = hits.filter(e => status(e.txt) === "OPEN").length;
+    return { hits, counts: c, kind, events: ev, episodes: ev };
   }
   // suggestions while writing: alias or role word → the name it stands for
   function suggest(word, fixes) {
