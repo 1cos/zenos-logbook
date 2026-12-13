@@ -1,0 +1,38 @@
+import { webkit } from '/Users/massimilianozubboli/cw-probe/node_modules/playwright-core/index.mjs'
+const U='http://127.0.0.1:8794/'; let pass=0,fail=0; const ok=(c,m)=>{c?pass++:fail++;console.log((c?'PASS ':'FAIL ')+m)}
+const call=async(op,d={},tok)=>{const r=await fetch(U,{method:'POST',headers:{'content-type':'application/json',...(tok?{authorization:'Bearer '+tok}:{})},body:JSON.stringify({op,...d})});return r.json()}
+const T=(await call('login',{name:'Max',pin:'4826'})).token
+await call('add_entry',{topic:'maintenance',text:'OPEN\nAxis oven door hinge is broken. Rico will come Friday.'},T)
+await call('add_entry',{topic:'maintenance',text:'DONE\nCooler fixed by Greg.'},T)
+await call('add_entry',{topic:'daily',text:'Krystal reported an ankle sprain at work on Dec 4. She will be off 5 days.'},T)
+await call('add_entry',{topic:'daily',text:'Krystal called in sick on Dec 8: stomach ache.'},T)
+await call('add_entry',{topic:'daily',text:'Krystal is out today with nausea.'},T)
+const br=await webkit.launch(); const pg=await br.newPage({viewport:{width:390,height:844},deviceScaleFactor:2})
+const errs=[]; pg.on('pageerror',e=>errs.push(e.message))
+await pg.goto('http://127.0.0.1:8793/'); await pg.getByRole('button',{name:'Max'}).click()
+for(const c of '4826') await pg.locator(`.pad [data-n="${c}"]`).click()
+await pg.waitForSelector('.sheet',{timeout:15000})
+ok(await pg.locator('#addBtn').isVisible(),'+ Add entry in basso, visibile')
+const bb=await pg.locator('#addBtn').boundingBox(); ok(bb.y>700,'il pulsante sta in basso (y='+Math.round(bb.y)+')')
+await pg.locator('.ear[data-k="maintenance"]').click()
+ok(await pg.locator('.row .st.OPEN').count()===1&&await pg.locator('.row .st.DONE').count()===1,'badge OPEN e DONE nella lista')
+await pg.locator('#fOpen').click(); ok(await pg.locator('.row').count()===1,'filtro «Only open»: 1 voce')
+await pg.locator('.ear[data-k="__open"]').click(); ok(await pg.locator('.row').count()===1,'vista «Open» di tutti i temi')
+await pg.screenshot({path:'shot_open.png'})
+await pg.locator('.row').first().click(); await pg.getByRole('button',{name:'Mark DONE'}).click(); await pg.waitForTimeout(800)
+await pg.locator('.x').first().click().catch(()=>{}); await pg.waitForTimeout(300)
+ok(await pg.locator('.row').count()===0,'chiusa da qui: sparisce da «Open»')
+await pg.locator('.ear[data-k="daily"]').click(); ok((await pg.locator('#lst .empty').innerText()).includes('Nothing open in'),'filtro acceso: messaggio chiaro'); await pg.locator('#fOpen').click()
+// search keeps focus
+await pg.locator('#q').click(); await pg.keyboard.type('krys'); ok(await pg.evaluate(()=>document.activeElement.id==='q'),'la ricerca non perde la tastiera')
+console.log('DBG', await pg.evaluate(()=>({tab:document.querySelector('.ear[aria-selected=true]')?.dataset.k, rows:document.querySelectorAll('.row').length, pane:!!document.querySelector('.pane'), ents:[...document.querySelectorAll('b.ent')].map(x=>x.textContent).join(',')})));
+await pg.locator('b.ent',{hasText:'Krystal'}).first().click({timeout:5000}); await pg.waitForSelector('.chr')
+const lines=await pg.locator('.chr').allInnerTexts(); console.log(lines.join(' || ').replace(/\n/g,' '))
+ok(lines.length===3,'pagina del nome: una riga per evento (3)')
+ok(lines.some(l=>/12\/04/.test(l)&&/5 days/.test(l)),'riga slogatura + 5 days')
+ok(await pg.locator('.chr mark').count()>=1,'durata evidenziata')
+ok(await pg.locator('.pane >> text=Entries that mention it').count()===0,'secondo elenco sparito')
+await pg.screenshot({path:'shot_nome.png'})
+await pg.locator('.chr').first().click(); await pg.waitForSelector('#eSt'); ok(true,'toccando la riga si apre la voce')
+console.log('errori pagina:',errs.length,errs.join('|')); ok(errs.length===0,'nessun errore JS')
+console.log(`${pass} pass, ${fail} fail`); await br.close()

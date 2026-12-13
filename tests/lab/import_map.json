@@ -1,0 +1,1 @@
+{ "imports": { "https://esm.sh/@supabase/supabase-js@2": "./fake2.ts", "jsr:@supabase/functions-js/edge-runtime.d.ts": "./empty.ts" } }

@@ -13,8 +13,8 @@
     "stove", "range", "warmer", "heat lamp", "saladette", "printer", "compressor", "bathroom", "restroom", "toilet", "sink", "drain", "dish machine", "hot box", "salamander", "panini press", "blender", "scale", "ac unit", "ac units"];
   const MODSTOP = new Set(("the a an and or of in on at to for from by with new old big small little main double door two three one our their his her this that is are was were has have had still also then " +
     "chef broken old repaired replaced fixed dead hot cold").split(" "));
-  const ABSENT = /\b(absent|absence|out sick|called (in|out)|no[- ]?show|didn'?t (come|show)|not coming in|not coming|staying home|out on rest|on rest|day off|sick)\b/i;
-  const HEALTH = /\b(ER|emergency room|hospital|doctor|injur\w*|sprain\w*|fracture\w*|medical|urgent care|dizzy|nauseous|fever)\b/;
+  const ABSENT = /\b(absent|absence|out sick|called (in|out)|no[- ]?show|didn'?t (come|show)|not coming in|not coming|staying home|stayed home|out on rest|on rest|day off|sick|(?:is|was|will be) out|out (?:today|tomorrow|this week)|(?:will be|is|was) off|off \d+ days?)\b/i;
+  const HEALTH = /\b(ER|emergency room|hospital|doctor|injur\w*|sprain\w*|fracture\w*|medical|urgent care|dizzy|nauseous|fever)\b|\b(?:nausea|stomach\w*|headache|migraine|flu|covid|cough\w*|pain\w*|bellyache)\b/i;
   const BREAK = /\b(broke|broken|not working|stopped working|doesn'?t work|won'?t|will not|out of order|burnt|burned|leak|tripped|error|repair|not keeping|fault|melted)\b/i;
   const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const norm = s => s.toLowerCase().replace(/[’']s\b/g, "").replace(/[^a-z0-9/ -]/g, " ").replace(/\s+/g, " ").trim();
@@ -85,7 +85,7 @@
   const PRON = /^\s*(she|he|it|they|her|his|its|their|this|that)\b/i;
   function isoOf(label, entryAt) {            // «dec 4» + the entry's date → a full date (year taken from the entry; a later month means the year before)
     const m = /^(\w{3}) (\d{1,2})$/.exec(label || ""); const at = new Date(entryAt); if (!m) return at.toISOString();
-    let y = at.getUTCFullYear(); const mo = MON.indexOf(m[1]); if (mo > at.getUTCMonth() + 1) y--;
+    let y = at.getFullYear(); const mo = MON.indexOf(m[1]); if (mo > at.getMonth() + 1) y--;   // 1.5: the phone's own day, like the rest of the app
     return new Date(Date.UTC(y, mo, Number(m[2]), 12)).toISOString();
   }
   function events(hit, key, fixes, R) {
@@ -148,6 +148,34 @@
     known.forEach((name, k) => { if (k[0] === w[0] && Math.abs(k.length - w.length) <= Math.max(max, 1)) { const l = lev(k, w); if (l <= max || (w.length >= 7 && k.length >= 7 && k.slice(0, 2) === w.slice(0, 2) && l <= 3)) out.push(name) } });
     return [...new Set(out)].slice(0, 2);
   }
-  G.LBEnt = { didYouMean, scan, mentions, html, page, suggest, resolver, norm, status };
+  // 1.5 (Max 13/12): the page of a name is a plain chronology: ONE line per event = date · type · short comment (the sentence written in the entry,
+  // cut at about 80 characters, not a summary). A length of time («5 days off», «until Friday») is kept visible and highlighted.
+  const DUR = /\b(\d+\s*(?:days?|gg|weeks?|wks?|hours?|hrs?)(?:\s+off)?|(?:until|through|till|back\s+(?:on|by))\s+(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*(?:\s+\d{1,2}(?:\/\d{1,2})?)?|until\s+\d{1,2}\/\d{1,2})\b/i;
+  function shortLine(text) {
+    let t = String(text).replace(/\s+/g, " ").trim().replace(/^(?:on\s+)?(?:[A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\s*[:,\-–—]\s*/, "");
+    if (t.length > 80) {
+      const d = DUR.exec(t), cut = t.slice(0, 80), sp = cut.lastIndexOf(" ");
+      let head = sp > 50 ? cut.slice(0, sp) : cut;
+      t = head + "…" + (d && d.index + d[0].length > head.length ? " " + d[0] : "");
+    }
+    return t;
+  }
+  const TYPE = [["absence", "Absent"], ["health", "Health"], ["breakdown", "Breakdown"]];
+  function chrono(key, entries, fixes) {
+    const pg = page(key, entries, fixes), p2 = n => String(n).padStart(2, "0");
+    const rows = pg.events.map(x => {
+      const dt = new Date(x.when), dated = x.dated;
+      const ds = dated ? p2(dt.getUTCMonth() + 1) + "/" + p2(dt.getUTCDate()) : p2(new Date(x.entryAt).getMonth() + 1) + "/" + p2(new Date(x.entryAt).getDate());
+      const type = (TYPE.find(t => x.tags.includes(t[0])) || [0, "Note"])[1];
+      const text = shortLine(x.text), m = DUR.exec(text);
+      return { entry: x.entry, date: ds, dated, until: x.until, type, rank: TYPE.findIndex(t => t[1] === type), text: x.text, dur: m ? m[0] : null, when: x.when };
+    });
+    // one line per event: sentences of the same entry that carry the same date are ONE event («ankle sprain» + «she will be off 5 days»)
+    const out = [];
+    rows.forEach(r => { const o = out.find(q => q.entry === r.entry && q.date === r.date && q.dated === r.dated);
+      if (o) { o.text += " " + r.text; if (o.rank < 0 || (r.rank >= 0 && r.rank < o.rank)) { o.rank = r.rank; o.type = r.type } o.until = o.until || r.until } else out.push({ ...r }) });
+    return out.map(o => { const text = shortLine(o.text), m = DUR.exec(text); return { entry: o.entry, date: o.date, dated: o.dated, until: o.until, type: o.type, text, dur: m ? m[0] : null, when: o.when } });
+  }
+  G.LBEnt = { chrono, shortLine, didYouMean, scan, mentions, html, page, suggest, resolver, norm, status };
   if (typeof module !== "undefined") module.exports = G.LBEnt;
 })(typeof window !== "undefined" ? window : globalThis);
