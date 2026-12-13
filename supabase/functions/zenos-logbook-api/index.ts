@@ -4,7 +4,7 @@
 import 'jsr:@supabase/functions-js/edge-runtime.d.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 
-const BUILD = 'logbook-1.3'
+const BUILD = 'logbook-1.9'
 const ORIGINS = ['https://1cos.github.io', 'http://localhost:8793', 'http://127.0.0.1:8793']
 const svc = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '', { auth: { persistSession: false } })
 const BUCKET = 'logbook-photos'
@@ -76,11 +76,13 @@ async function claimPin(b: any) {
 }
 
 // 1.3: the reads run side by side (they used to run one after the other)
+// 1.9: also the corrections of names (logbook_entities: other ways of calling a name, hidden names)
 async function state(meId: number) {
-  const [topics, people, entries] = await Promise.all([
+  const [topics, people, entries, fixes] = await Promise.all([
     svc.from('logbook_topics').select('id,name,hint,has_amount,sort,created_at').order('sort').order('created_at').then(must),
     svc.from('logbook_people').select('id,name').then(must),
-    svc.from('logbook_entries').select('id,topic_id,person_id,body,amount,photo_path,created_at,edited_at').order('created_at', { ascending: false }).limit(1500).then(must),
+    svc.from('logbook_entries').select('id,topic_id,person_id,body,amount,photo_path,created_at,edited_at').is('hidden_at', null).order('created_at', { ascending: false }).limit(1500).then(must),
+    svc.from('logbook_entities').select('key,name,kind,aliases,hidden').then(must),
   ]) as any[][]
   const pn = Object.fromEntries(people.map(p => [p.id, p.name]))
   const ids = entries.map(e => e.id)
@@ -92,6 +94,7 @@ async function state(meId: number) {
   const urls: Record<string, string> = {}
   signed.forEach(x => { if (x.signedUrl) urls[x.path] = x.signedUrl })
   return {
+    fixes,
     topics: topics.map(t => ({ id: t.id, name: t.name, hint: t.hint || '', amount: t.has_amount })),
     entries: entries.map(e => ({
       id: e.id, topic: e.topic_id, who: pn[e.person_id] || '?', mine: e.person_id === meId, txt: e.body, amount: e.amount === null ? null : Number(e.amount), at: e.created_at,
@@ -119,8 +122,8 @@ async function addEntry(u: { id: number }, b: any) {
     const up = await svc.storage.from(BUCKET).upload(photo_path, bin, { contentType: 'image/jpeg' })
     if (up.error) throw up.error
   }
-  must(await svc.from('logbook_entries').insert({ topic_id: topic, person_id: u.id, body, amount, photo_path }))
-  return { ok: true }
+  const ins = must(await svc.from('logbook_entries').insert({ topic_id: topic, person_id: u.id, body, amount, photo_path }).select('id').single()) as any
+  return { ok: true, id: ins.id as string }
 }
 async function addComment(u: { id: number }, b: any) {
   const body = clean(b?.text, 2000), entry = clean(b?.entry, 40)
@@ -157,6 +160,8 @@ async function deleteEntry(u: { id: number }, b: any) {
   const { count } = await svc.from('logbook_comments').select('id', { count: 'exact', head: true }).eq('entry_id', e.id).neq('person_id', u.id)
   if ((count ?? 0) > 0) throw new HttpError(409, 'has_comments')
   must(await svc.from('logbook_comments').delete().eq('entry_id', e.id))
+  // 1.6: a note written by T.E.C. has a row in logbook_tec_log (FK): it goes first, otherwise the database refused the delete (error 500 on 13/11)
+  must(await svc.from('logbook_tec_log').delete().eq('entry_id', e.id))
   must(await svc.from('logbook_entries').delete().eq('id', e.id).eq('person_id', u.id))
   if (e.photo_path) await svc.storage.from(BUCKET).remove([e.photo_path])
   return { ok: true }
@@ -192,6 +197,209 @@ async function addTopic(u: { id: number }, b: any) {
   return { ok: true, id }
 }
 
+// 1.9 (Max 12/12): anyone signed in may correct a name found in the entries (other ways of calling it, rename, hide). Nothing is deleted; changes are signed.
+async function entitySave(u: { id: number }, b: any) {
+  const key = clean(b?.key, 80)
+  if (!/^(name|eq|date):[a-z0-9/ -]{1,60}$/.test(key)) throw new HttpError(400, 'key')
+  const kind = key.split(':')[0]
+  const name = clean(b?.name, 60)
+  const aliases = Array.isArray(b?.aliases) ? [...new Set(b.aliases.map((a: unknown) => clean(a, 60)).filter((a: string) => a.length >= 3))].slice(0, 20) : null
+  const old = must(await svc.from('logbook_entities').select('key,name,aliases,hidden').eq('key', key).maybeSingle()) as any
+  const row: Record<string, unknown> = { key, kind, updated_by: u.id, updated_at: new Date().toISOString(),
+    name: name || old?.name || clean(b?.fallbackName, 60) || key.split(':')[1],
+    aliases: aliases ?? old?.aliases ?? [], hidden: typeof b?.hidden === 'boolean' ? b.hidden : (old?.hidden ?? false) }
+  if (old) must(await svc.from('logbook_entities').update(row).eq('key', key))
+  else must(await svc.from('logbook_entities').insert(row))
+  return { ok: true }
+}
+
+// 1.4: T.E.C.'s own door. A key linked to one person. 1.5: it can add an entry, find recent notes (read only), add a comment under a
+// note and edit the notes of its own person. Never delete, never a PIN, never a new topic. The same situation is never written twice.
+async function tecKey(req: Request) {
+  const h = req.headers.get('authorization') || ''
+  const key = h.startsWith('Bearer ') ? h.slice(7).trim() : ''
+  if (!/^[0-9a-f]{64}$/.test(key)) throw new HttpError(401, 'unauthorized')
+  const k = must(await svc.from('logbook_tec_keys').select('id,person_id,active').eq('key_hash', await sha256hex(key)).maybeSingle()) as any
+  if (!k || !k.active) throw new HttpError(401, 'unauthorized')
+  const p = must(await svc.from('logbook_people').select('id,active').eq('id', k.person_id).maybeSingle()) as any
+  if (!p || !p.active) throw new HttpError(401, 'unauthorized')
+  return { keyId: k.id as number, id: p.id as number }
+}
+function tecSituation(b: any) {
+  const sit = clean(b?.situation, 80)
+  if (!/^[\w.:-]{3,80}$/.test(sit)) throw new HttpError(400, 'situation')
+  return sit
+}
+async function tecAddEntry(req: Request, b: any) {
+  const u = await tecKey(req)
+  const sit = tecSituation(b)
+  const done = must(await svc.from('logbook_tec_log').select('entry_id').eq('situation', sit).maybeSingle()) as any
+  if (done) return { ok: true, already: true }
+  await addEntry({ id: u.id }, b)
+  const e = must(await svc.from('logbook_entries').select('id').eq('person_id', u.id).order('created_at', { ascending: false }).limit(1)) as any[]
+  must(await svc.from('logbook_tec_log').insert({ situation: sit, entry_id: e[0].id, key_id: u.keyId }))
+  return { ok: true, already: false }
+}
+// 1.5: recent notes, newest first, text only (no photos), at most 15; q = a word to look for
+async function tecFind(req: Request, b: any, authFn: (r: Request) => Promise<{ keyId: number; id: number }> = tecKey) {
+  const u = await authFn(req)
+  const q = clean(b?.q, 60).toLowerCase()
+  const [topics, people, entries] = await Promise.all([
+    svc.from('logbook_topics').select('id,name').then(must),
+    svc.from('logbook_people').select('id,name').then(must),
+    (b?.hidden === true ? svc.from('logbook_entries').select('id,topic_id,person_id,body,amount,created_at,edited_at,hidden_at').not('hidden_at', 'is', null) : svc.from('logbook_entries').select('id,topic_id,person_id,body,amount,created_at,edited_at,hidden_at').is('hidden_at', null)).order('created_at', { ascending: false }).limit(200).then(must),
+  ]) as any[][]
+  const tn = Object.fromEntries(topics.map(t => [t.id, t.name])), pn = Object.fromEntries(people.map(p => [p.id, p.name]))
+  const hit = entries.filter(e => !q || String(e.body).toLowerCase().includes(q)).slice(0, 15)
+  const ids = hit.map(e => e.id)
+  const comments = ids.length ? (await svc.from('logbook_comments').select('entry_id,body,created_at').in('entry_id', ids).order('created_at').then(must)) as any[] : []
+  return { ok: true, notes: hit.map(e => ({
+    id: e.id, topic: tn[e.topic_id] || e.topic_id, who: pn[e.person_id] || '?', mine: e.person_id === u.id, at: e.created_at, edited: e.edited_at || null,
+    txt: String(e.body).slice(0, 400), amount: e.amount === null ? null : Number(e.amount), hidden: e.hidden_at || null,
+    comments: comments.filter(c => c.entry_id === e.id).map(c => String(c.body).slice(0, 200)),
+  })) }
+}
+async function tecAddComment(req: Request, b: any) {
+  const u = await tecKey(req)
+  const sit = tecSituation(b)
+  const entry = clean(b?.entry, 40), body = clean(b?.text, 2000)
+  if (!/^[0-9a-f-]{36}$/.test(entry)) throw new HttpError(400, 'entry')
+  if (!body) throw new HttpError(400, 'empty')
+  const done = must(await svc.from('logbook_tec_log').select('entry_id').eq('situation', sit).maybeSingle()) as any
+  if (done) return { ok: true, already: true }
+  const e = must(await svc.from('logbook_entries').select('id').eq('id', entry).maybeSingle()) as any
+  if (!e) throw new HttpError(404, 'not_found')
+  must(await svc.from('logbook_comments').insert({ entry_id: entry, person_id: u.id, body }))
+  must(await svc.from('logbook_tec_log').insert({ situation: sit, entry_id: entry, key_id: u.keyId, kind: 'comment' }))
+  return { ok: true, already: false }
+}
+// only the notes of the key's own person (the same rule as in the app: you edit your own)
+async function tecEditEntry(req: Request, b: any) {
+  const u = await tecKey(req)
+  return await editEntry({ id: u.id }, b)
+}
+
+// 1.6 (Max 13/11): T.E.C. can HIDE (never delete) a note it wrote itself, put it back, or move it to ANOTHER EXISTING section. Only notes of the key's own
+// person that have T.E.C.'s register row; nothing is deleted, no PIN, no new section; hidden notes stay in the database and can be restored.
+async function tecOwnNote(req: Request, b: any) {
+  const u = await tecKey(req)
+  const id = clean(b?.entry, 40)
+  if (!/^[0-9a-f-]{36}$/.test(id)) throw new HttpError(400, 'entry')
+  const e = must(await svc.from('logbook_entries').select('id,person_id,topic_id,amount,hidden_at,hidden_by').eq('id', id).maybeSingle()) as any
+  if (!e) throw new HttpError(404, 'not_found')
+  if (e.person_id !== u.id) throw new HttpError(403, 'not_yours')
+  const reg = must(await svc.from('logbook_tec_log').select('entry_id,kind').eq('entry_id', id)) as any[]
+  if (!reg.some(r => !r.kind || r.kind === 'entry')) throw new HttpError(403, 'not_written_by_tec')
+  return e
+}
+async function tecHideEntry(req: Request, b: any) {
+  const e = await tecOwnNote(req, b)
+  if (e.hidden_at) return { ok: true, already: true }
+  must(await svc.from('logbook_entries').update({ hidden_at: new Date().toISOString(), hidden_by: 'tec' }).eq('id', e.id).is('hidden_at', null))
+  return { ok: true, already: false }
+}
+async function tecRestoreEntry(req: Request, b: any) {
+  const e = await tecOwnNote(req, b)
+  if (!e.hidden_at) return { ok: true, already: true }
+  if (e.hidden_by !== 'tec') throw new HttpError(403, 'hidden_by_someone_else')
+  must(await svc.from('logbook_entries').update({ hidden_at: null, hidden_by: null }).eq('id', e.id))
+  return { ok: true, already: false }
+}
+async function tecMoveEntry(req: Request, b: any) {
+  const e = await tecOwnNote(req, b)
+  const topic = clean(b?.topic, 40)
+  const t = must(await svc.from('logbook_topics').select('id,has_amount').eq('id', topic).maybeSingle()) as any
+  if (!t) throw new HttpError(400, 'topic')                       // only existing sections, never a new one
+  if (e.topic_id === topic) return { ok: true, already: true }
+  if (e.amount !== null && e.amount !== undefined && !t.has_amount) throw new HttpError(409, 'amount_would_be_lost')   // nothing is lost silently
+  must(await svc.from('logbook_entries').update({ topic_id: topic, edited_at: new Date().toISOString() }).eq('id', e.id))
+  return { ok: true, already: false }
+}
+
+// 1.7 (Max 29/11, B-139): Muse's own door. A key linked to one person (Max), shown as that person. It expires, it is rate-limited,
+// every call is registered (when, op, outcome, never texts). It can add, find, comment and edit entries of its person (hand-written too);
+// the text BEFORE every edit is saved first (no saved copy = no edit). Never delete, never hide, never a PIN, never a new topic.
+async function museKey(req: Request) {
+  const h = req.headers.get('authorization') || ''
+  const key = h.startsWith('Bearer ') ? h.slice(7).trim() : ''
+  if (!/^[0-9a-f]{64}$/.test(key)) throw new HttpError(401, 'unauthorized')
+  const k = must(await svc.from('logbook_muse_keys').select('id,person_id,active,expires_at').eq('key_hash', await sha256hex(key)).maybeSingle()) as any
+  if (!k || !k.active || new Date(k.expires_at) <= new Date()) throw new HttpError(401, 'unauthorized')
+  const p = must(await svc.from('logbook_people').select('id,active').eq('id', k.person_id).maybeSingle()) as any
+  if (!p || !p.active) throw new HttpError(401, 'unauthorized')
+  const since = new Date(Date.now() - 60_000).toISOString()
+  const { count } = await svc.from('logbook_muse_log').select('id', { count: 'exact', head: true }).eq('key_id', k.id).gte('created_at', since)
+  if ((count ?? 0) >= 30) { await svc.from('logbook_muse_log').insert({ key_id: k.id, op: 'rate_limit', ok: false }); throw new HttpError(429, 'rate_limit') }
+  return { keyId: k.id as number, id: p.id as number }
+}
+async function museRun(req: Request, op: string, fn: (u: { keyId: number; id: number }) => Promise<any>) {
+  const u = await museKey(req)
+  let ok = false, entry: string | null = null
+  try { const r = await fn(u); ok = true; entry = typeof r?.entry_id === 'string' ? r.entry_id : null; return r }
+  finally { await svc.from('logbook_muse_log').insert({ key_id: u.keyId, op, ok, entry_id: entry }) }
+}
+async function museAddEntry(req: Request, b: any) {
+  return museRun(req, 'add_entry', async u => {
+    const r = await addEntry({ id: u.id }, b)
+    must(await svc.from('logbook_muse_made').insert({ item_id: r.id, kind: 'entry', key_id: u.keyId }))
+    return { ok: true, id: r.id, entry_id: r.id }
+  })
+}
+async function museAddComment(req: Request, b: any) {
+  return museRun(req, 'add_comment', async u => {
+    const body = clean(b?.text, 2000), entry = clean(b?.entry, 40)
+    if (!body) throw new HttpError(400, 'empty')
+    if (!/^[0-9a-f-]{36}$/.test(entry)) throw new HttpError(400, 'entry')
+    const e = must(await svc.from('logbook_entries').select('id').eq('id', entry).maybeSingle()) as any
+    if (!e) throw new HttpError(404, 'not_found')
+    const c = must(await svc.from('logbook_comments').insert({ entry_id: entry, person_id: u.id, body }).select('id').single()) as any
+    must(await svc.from('logbook_muse_made').insert({ item_id: String(c.id), kind: 'comment', key_id: u.keyId }))
+    return { ok: true, entry_id: entry }
+  })
+}
+async function museEditEntry(req: Request, b: any) {
+  return museRun(req, 'edit_entry', async u => {
+    const e = await ownEntry({ id: u.id }, b)
+    const cur = must(await svc.from('logbook_entries').select('body,amount,edited_at').eq('id', e.id).maybeSingle()) as any
+    // saved FIRST: if this fails, the edit does not happen
+    must(await svc.from('logbook_entry_history').insert({ entry_id: e.id, body_before: cur.body, amount_before: cur.amount, edited_at_before: cur.edited_at, key_id: u.keyId }))
+    await editEntry({ id: u.id }, b)
+    return { ok: true, entry_id: e.id }
+  })
+}
+// 1.8 (Max 30/11, richiesta di Muse): allegare UNA foto a una voce esistente di Max. Solo se la voce non ha già una foto (mai sostituire, mai togliere);
+// stessa regola dell'app e del contenitore: solo JPEG in base64, massimo 3 MB; nessun URL (la funzione non scarica nulla da fuori). Non segna la voce come «modificata».
+async function musePhoto(req: Request, b: any) {
+  return museRun(req, 'attach_photo', async u => {
+    const m = typeof b?.photo === 'string' ? /^data:image\/(jpeg|png|webp|heic|heif|gif);base64,([A-Za-z0-9+\/=\s]+)$/.exec(b.photo) : null
+    if (!m) throw new HttpError(400, 'photo')
+    if (m[1] !== 'jpeg') throw new HttpError(400, 'only_jpeg')
+    let bin: Uint8Array
+    try { bin = Uint8Array.from(atob(m[2].replace(/\s/g, '')), c => c.charCodeAt(0)) } catch { throw new HttpError(400, 'photo') }
+    if (bin.length > 3_000_000) throw new HttpError(400, 'photo_too_big')
+    if (!(bin[0] === 0xff && bin[1] === 0xd8)) throw new HttpError(400, 'photo')
+    const e = await ownEntry({ id: u.id }, b)
+    const hid = must(await svc.from('logbook_entries').select('hidden_at,photo_path').eq('id', e.id).maybeSingle()) as any
+    if (hid.hidden_at) throw new HttpError(404, 'not_found')
+    if (hid.photo_path) throw new HttpError(409, 'has_photo')
+    const path = `${new Date().toISOString().slice(0, 7)}/${crypto.randomUUID()}.jpg`
+    const up = await svc.storage.from(BUCKET).upload(path, bin, { contentType: 'image/jpeg' })
+    if (up.error) throw up.error
+    const { data, error } = await svc.from('logbook_entries').update({ photo_path: path }).eq('id', e.id).is('photo_path', null).select('id')
+    if (error || !data?.length) { await svc.storage.from(BUCKET).remove([path]); if (error) throw error; throw new HttpError(409, 'has_photo') }
+    return { ok: true, entry_id: e.id as string }
+  })
+}
+// the saved earlier texts of one entry, newest first (to restore one: edit the entry with that text)
+async function museHistory(req: Request, b: any) {
+  return museRun(req, 'history', async () => {
+    const id = clean(b?.entry, 40)
+    if (!/^[0-9a-f-]{36}$/.test(id)) throw new HttpError(400, 'entry')
+    const rows = must(await svc.from('logbook_entry_history').select('id,body_before,amount_before,edited_at_before,created_at').eq('entry_id', id).order('created_at', { ascending: false }).limit(20)) as any[]
+    return { ok: true, versions: rows.map(r => ({ id: r.id, txt: r.body_before, amount: r.amount_before === null ? null : Number(r.amount_before), saved_at: r.created_at })), entry_id: id }
+  })
+}
+
 Deno.serve(async req => {
   const H = cors(req.headers.get('origin') || '')
   if (req.method === 'OPTIONS') return new Response('ok', { headers: H })
@@ -205,6 +413,19 @@ Deno.serve(async req => {
     }
     else if (b.op === 'login') out = await login(req, b)
     else if (b.op === 'claim_pin') out = await claimPin(b)
+    else if (b.op === 'tec_add_entry') out = await tecAddEntry(req, b)
+    else if (b.op === 'tec_find') out = await tecFind(req, b)
+    else if (b.op === 'tec_add_comment') out = await tecAddComment(req, b)
+    else if (b.op === 'tec_edit_entry') out = await tecEditEntry(req, b)
+    else if (b.op === 'tec_hide_entry') out = await tecHideEntry(req, b)
+    else if (b.op === 'tec_restore_entry') out = await tecRestoreEntry(req, b)
+    else if (b.op === 'tec_move_entry') out = await tecMoveEntry(req, b)
+    else if (b.op === 'muse_add_entry') out = await museAddEntry(req, b)
+    else if (b.op === 'muse_find') out = await museRun(req, 'find', u => tecFind(req, b, async () => u))
+    else if (b.op === 'muse_add_comment') out = await museAddComment(req, b)
+    else if (b.op === 'muse_edit_entry') out = await museEditEntry(req, b)
+    else if (b.op === 'muse_history') out = await museHistory(req, b)
+    else if (b.op === 'muse_attach_photo') out = await musePhoto(req, b)
     else {
       const u = await auth(req)
       switch (b.op) {
@@ -215,11 +436,12 @@ Deno.serve(async req => {
         case 'delete_entry': out = await deleteEntry(u, b); break
         case 'add_comment': out = await addComment(u, b); break
         case 'add_topic': out = await addTopic(u, b); break
+        case 'entity_save': out = await entitySave(u, b); break
         case 'logout': await svc.from('logbook_sessions').update({ revoked_at: new Date().toISOString() }).eq('id', u.session); out = { ok: true }; break
         default: throw new HttpError(400, 'op')
       }
       // 1.3: after a change the fresh logbook comes back in the same answer (one call instead of two)
-      if (['add_entry', 'edit_entry', 'delete_entry', 'add_comment', 'add_topic'].includes(b.op))
+      if (['add_entry', 'edit_entry', 'delete_entry', 'add_comment', 'add_topic', 'entity_save'].includes(b.op))
         out = { ...(out as object), state: { me: u.name, choosePin: !u.pinChosen, ...(await state(u.id)) } }
     }
     return new Response(JSON.stringify(out), { headers: H })
