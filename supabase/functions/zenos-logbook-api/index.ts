@@ -93,7 +93,8 @@ async function state(meId: number) {
   ]) as any[][]
   const pn = Object.fromEntries(people.map(p => [p.id, p.name]))
   const ids = entries.map(e => e.id)
-  const paths = entries.filter(e => e.photo_path).map(e => e.photo_path)
+  const extra: any[] = ids.length ? await svc.from('logbook_entry_photos').select('entry_id,path').in('entry_id', ids).order('id').then(must) : []
+  const paths = [...entries.filter(e => e.photo_path).map(e => e.photo_path), ...extra.map(x => x.path)]
   const [comments, signed] = await Promise.all([
     ids.length ? svc.from('logbook_comments').select('id,entry_id,person_id,body,created_at').in('entry_id', ids).order('created_at').then(must) : [],
     paths.length ? svc.storage.from(BUCKET).createSignedUrls(paths, 6 * 3600).then(must) : [],
@@ -106,6 +107,7 @@ async function state(meId: number) {
     entries: entries.map(e => ({
       id: e.id, topic: e.topic_id, who: pn[e.person_id] || '?', mine: e.person_id === meId, txt: e.body, amount: e.amount === null ? null : Number(e.amount), at: e.created_at,
       edited: e.edited_at || null, photo: e.photo_path ? urls[e.photo_path] || null : null,
+      photos: [e.photo_path, ...extra.filter(x => x.entry_id === e.id).map(x => x.path)].filter(Boolean).map((p: string) => urls[p]).filter(Boolean),
       status: e.status || null, closedAt: e.closed_at || null, closedBy: e.closed_by ? pn[e.closed_by] || null : null,
       comments: comments.filter(c => c.entry_id === e.id).map(c => ({ id: c.id, who: pn[c.person_id] || '?', txt: c.body, at: c.created_at })),
     })),
@@ -141,6 +143,39 @@ async function addEntry(u: { id: number }, b: any) {
   const status = b?.status === 'open' || b?.status === 'done' ? b.status : firstLineStatus(body)
   const ins = must(await svc.from('logbook_entries').insert({ topic_id: topic, person_id: u.id, body, amount, photo_path, status, client_key }).select('id').single()) as any
   return { ok: true, id: ins.id as string }
+}
+const MAX_PHOTOS = 10
+function jpegBytes(data: unknown): Uint8Array {
+  const m = typeof data === 'string' ? /^data:image\/jpeg;base64,([A-Za-z0-9+\/=\s]+)$/.exec(data) : null
+  if (!m) throw new HttpError(400, 'photo')
+  let bin: Uint8Array
+  try { bin = Uint8Array.from(atob(m[1].replace(/\s/g, '')), c => c.charCodeAt(0)) } catch { throw new HttpError(400, 'photo') }
+  if (bin.length > 3_000_000) throw new HttpError(400, 'photo_too_big')
+  if (!(bin[0] === 0xff && bin[1] === 0xd8)) throw new HttpError(400, 'photo')
+  return bin
+}
+/** Aggiunge UNA foto a una voce: la prima va in photo_path, le altre nella tabella delle foto. Mai sostituisce né toglie niente. Massimo 10 per voce. */
+async function addPhotoTo(entryId: string, bin: Uint8Array, by: number | null) {
+  const cur = must(await svc.from('logbook_entries').select('photo_path').eq('id', entryId).maybeSingle()) as any
+  const n = must(await svc.from('logbook_entry_photos').select('id').eq('entry_id', entryId)) as any[]
+  if ((cur?.photo_path ? 1 : 0) + n.length >= MAX_PHOTOS) throw new HttpError(409, 'too_many_photos')
+  const path = `${new Date().toISOString().slice(0, 7)}/${crypto.randomUUID()}.jpg`
+  const up = await svc.storage.from(BUCKET).upload(path, bin, { contentType: 'image/jpeg' })
+  if (up.error) throw up.error
+  if (!cur?.photo_path) {
+    const { data, error } = await svc.from('logbook_entries').update({ photo_path: path }).eq('id', entryId).is('photo_path', null).select('id')
+    if (!error && data?.length) return path
+    // qualcuno ha messo la prima foto nello stesso istante: questa diventa un'altra foto
+  }
+  const ins = await svc.from('logbook_entry_photos').insert({ entry_id: entryId, path, by_person: by })
+  if (ins.error) { await svc.storage.from(BUCKET).remove([path]); throw ins.error }
+  return path
+}
+// foto in più (l'app le manda una alla volta dopo il salvataggio, così le richieste restano piccole)
+async function addPhoto(u: { id: number }, b: any) {
+  const e = await ownEntry(u, b)
+  await addPhotoTo(e.id, jpegBytes(b?.photo), u.id)
+  return { ok: true }
 }
 async function addComment(u: { id: number }, b: any) {
   const body = clean(b?.text, 2000), entry = clean(b?.entry, 40)
@@ -179,6 +214,7 @@ async function editEntry(u: { id: number }, b: any) {
 async function deleteEntry(u: { id: number }, b: any) {
   const e = await ownEntry(u, b)
   // 2.0: ONE step in the database (comments + T.E.C. register + entry, all or nothing). Other people's comments: the entry can be edited, not deleted.
+  const extraPaths = (must(await svc.from('logbook_entry_photos').select('path').eq('entry_id', e.id)) as any[]).map(x => x.path)
   const r = await svc.rpc('logbook_delete_entry', { p_entry: e.id, p_person: u.id })
   if (r.error) {
     if (/has_comments/.test(r.error.message)) throw new HttpError(409, 'has_comments')
@@ -186,7 +222,7 @@ async function deleteEntry(u: { id: number }, b: any) {
     if (/not_found/.test(r.error.message)) throw new HttpError(404, 'not_found')
     throw r.error
   }
-  if (r.data) await svc.storage.from(BUCKET).remove([r.data as string])
+  if (r.data || extraPaths.length) await svc.storage.from(BUCKET).remove([...(r.data ? [r.data as string] : []), ...extraPaths])
   return { ok: true }
 }
 // 2.0 (Max 13/12): ANYONE signed in can open or close an entry. The column is the truth; the first line («OPEN»/«DONE») of an entry written that way is kept in step,
@@ -428,15 +464,11 @@ async function musePhoto(req: Request, b: any) {
     if (bin.length > 3_000_000) throw new HttpError(400, 'photo_too_big')
     if (!(bin[0] === 0xff && bin[1] === 0xd8)) throw new HttpError(400, 'photo')
     const e = await ownEntry({ id: u.id }, b)
-    const hid = must(await svc.from('logbook_entries').select('hidden_at,photo_path').eq('id', e.id).maybeSingle()) as any
+    const hid = must(await svc.from('logbook_entries').select('hidden_at').eq('id', e.id).maybeSingle()) as any
     if (hid.hidden_at) throw new HttpError(404, 'not_found')
-    if (hid.photo_path) throw new HttpError(409, 'has_photo')
-    const path = `${new Date().toISOString().slice(0, 7)}/${crypto.randomUUID()}.jpg`
-    const up = await svc.storage.from(BUCKET).upload(path, bin, { contentType: 'image/jpeg' })
-    if (up.error) throw up.error
-    const { data, error } = await svc.from('logbook_entries').update({ photo_path: path }).eq('id', e.id).is('photo_path', null).select('id')
-    if (error || !data?.length) { await svc.storage.from(BUCKET).remove([path]); if (error) throw error; throw new HttpError(409, 'has_photo') }
-    return { ok: true, entry_id: e.id as string }
+    await addPhotoTo(e.id, bin, u.id)   // più foto per voce: aggiunge, non sostituisce mai (era: 409 has_photo)
+    const total = 1 + (must(await svc.from('logbook_entry_photos').select('id').eq('entry_id', e.id)) as any[]).length
+    return { ok: true, entry_id: e.id as string, photos: total }
   })
 }
 // the saved earlier texts of one entry, newest first (to restore one: edit the entry with that text)
@@ -483,6 +515,7 @@ Deno.serve(async req => {
         case 'add_entry': out = await addEntry(u, b); break
         case 'edit_entry': out = await editEntry(u, b); break
         case 'delete_entry': out = await deleteEntry(u, b); break
+        case 'add_photo': out = await addPhoto(u, b); break
         case 'add_comment': out = await addComment(u, b); break
         case 'add_topic': out = await addTopic(u, b); break
         case 'entity_save': out = await entitySave(u, b); break
@@ -491,7 +524,7 @@ Deno.serve(async req => {
         default: throw new HttpError(400, 'op')
       }
       // 1.3: after a change the fresh logbook comes back in the same answer (one call instead of two)
-      if (['add_entry', 'edit_entry', 'delete_entry', 'add_comment', 'add_topic', 'entity_save', 'set_status'].includes(b.op))
+      if (['add_entry', 'edit_entry', 'delete_entry', 'add_photo', 'add_comment', 'add_topic', 'entity_save', 'set_status'].includes(b.op))
         out = { ...(out as object), state: { me: u.name, choosePin: !u.pinChosen, ...(await state(u.id)) } }
     }
     return new Response(JSON.stringify(out), { headers: H })

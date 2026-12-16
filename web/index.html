@@ -323,29 +323,32 @@ function pane(html){document.getElementById("layer").innerHTML=`<div class="scri
   document.getElementById("scrim").addEventListener("click",e=>{if(e.target.id==="scrim"||e.target.closest(".x"))closePane()})}
 function closePane(){document.getElementById("layer").innerHTML=""}
 function failMsg(e){return e.message==="has_comments"?"Others commented on it: you can edit it, not delete it.":e.message==="offline"?"No connection. Nothing was saved, try again.":e.message==="signed_out"?"Please sign in again.":"Could not save. Try again."}
+let LASTR=null;
 async function send(btn,op,data,okMsg){btn.disabled=true;const old=btn.textContent;btn.textContent="Saving…";
-  try{const r=await call(op,data);if(r.state)keep(r.state);toast(okMsg);return true}catch(e){if(e.message!=="signed_out")toast(failMsg(e));btn.disabled=false;btn.textContent=old;return false}}
+  try{const r=await call(op,data);LASTR=r;if(r.state)keep(r.state);toast(okMsg);return true}catch(e){if(e.message!=="signed_out")toast(failMsg(e));btn.disabled=false;btn.textContent=old;return false}}
 
-function addEntry(){const T=topic(tab===OPENTAB?S.topics[0].id:tab),tid=T.id;let photo=null;const ckey=(crypto.randomUUID?crypto.randomUUID():String(Date.now())+Math.random().toString(16).slice(2)),DK="zenos_logbook_draft_"+tid;
+function addEntry(){const T=topic(tab===OPENTAB?S.topics[0].id:tab),tid=T.id;let photos=[];const ckey=(crypto.randomUUID?crypto.randomUUID():String(Date.now())+Math.random().toString(16).slice(2)),DK="zenos_logbook_draft_"+tid;
   pane(`<h3>${esc(T.name)}<button class="x" aria-label="Close">×</button></h3>
     <div><div class="lbl">What happened?</div><textarea id="txt" maxlength="4000" placeholder="Write it the way you'd say it."></textarea></div>
     ${T.amount?`<div><div class="lbl">Amount $ (optional)</div><input class="field" id="amt" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0.00"></div>`:""}
-    <label class="file"><input type="file" id="photo" accept="image/*"><span id="fileT">Add a photo (optional)</span></label>
+    <label class="file"><input type="file" id="photo" accept="image/*" multiple><span id="fileT">Add photos (optional, up to 10)</span></label>
     <label style="display:flex;gap:10px;align-items:center;min-height:44px"><input type="checkbox" id="trk" style="width:22px;height:22px"> <span>Track as open (shows in «Open» until someone closes it)</span></label>
     <button class="primary" id="save" disabled>Save</button>`);
   const tx=document.getElementById("txt");tx.focus();
   try{const d=localStorage.getItem(DK);if(d){tx.value=d;document.getElementById("save").disabled=!d.trim()}}catch(e){}   // draft: nothing is lost if the phone goes to sleep
   tx.oninput=()=>{document.getElementById("save").disabled=!tx.value.trim();try{localStorage.setItem(DK,tx.value)}catch(e){}};wireSuggest(tx);
-  document.getElementById("photo").onchange=e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>{const img=new Image();img.onload=()=>{
+  document.getElementById("photo").onchange=e=>{for(const f of [...e.target.files]){if(photos.length>=10)break;const r=new FileReader();r.onload=()=>{const img=new Image();img.onload=()=>{
     const s=Math.min(1,1200/Math.max(img.width,img.height));const cv=document.createElement("canvas");cv.width=Math.round(img.width*s);cv.height=Math.round(img.height*s);cv.getContext("2d").drawImage(img,0,0,cv.width,cv.height);
-    photo=cv.toDataURL("image/jpeg",.75);document.getElementById("fileT").textContent="Photo added ✓"};img.src=r.result};r.readAsDataURL(f)};
+    if(photos.length<10)photos.push(cv.toDataURL("image/jpeg",.75));document.getElementById("fileT").textContent=photos.length+(photos.length===1?" photo":" photos")+" added ✓ (tap to add more)"};img.src=r.result};r.readAsDataURL(f)}e.target.value=""};
   document.getElementById("save").onclick=async e=>{const a=document.getElementById("amt");
-    if(await send(e.target,"add_entry",{topic:tid,text:tx.value.trim(),amount:a&&a.value!==""?a.value:null,photo,key:ckey,status:document.getElementById("trk").checked?"open":undefined},"Saved")){try{localStorage.removeItem(DK)}catch(e){}closePane();q="";if(tab!==OPENTAB)tab=tid;render()}};
+    if(await send(e.target,"add_entry",{topic:tid,text:tx.value.trim(),amount:a&&a.value!==""?a.value:null,photo:photos[0]||null,key:ckey,status:document.getElementById("trk").checked?"open":undefined},"Saved")){try{localStorage.removeItem(DK)}catch(e){}
+      const eid=LASTR&&LASTR.id;let bad=0;if(eid)for(const ph of photos.slice(1)){try{await call("add_photo",{entry:eid,photo:ph})}catch(x){bad++}}   // photos 2..10, one request each (small requests)
+      if(bad)toast(bad+" photo(s) did not upload: open the entry and try again");closePane();q="";if(tab!==OPENTAB)tab=tid;render()}};
 }
 function openEntry(eid){const e=S.entries.find(x=>x.id===eid);if(!e)return;
   const when=iso=>new Date(iso).toLocaleDateString("en-US",{month:"short",day:"numeric"})+", "+hm(iso);
   pane(`<h3>${esc(topic(e.topic).name)}<button class="x" aria-label="Close">×</button></h3>
-    <div class="big">${LBEnt.html(e.txt,S.fixes)}</div>${e.photo?`<img class="thumb" style="max-height:340px" src="${esc(e.photo)}" alt="">`:""}
+    <div class="big">${LBEnt.html(e.txt,S.fixes)}</div>${(e.photos&&e.photos.length?e.photos:(e.photo?[e.photo]:[])).map(u=>`<img class="thumb" style="max-height:340px;margin-bottom:8px" src="${esc(u)}" alt="">`).join("")}
     <div class="meta">${e.status?`<span class="st ${stOf(e)}">${stOf(e)}</span>`:""}${esc(e.who)} · ${when(e.at)}${e.amount!=null?" · "+money(e.amount):""}${e.edited?" · edited "+when(e.edited):""}${e.status==="done"&&e.closedBy?" · closed by "+esc(e.closedBy)+(e.closedAt?", "+when(e.closedAt):""):""}</div>
     <div class="mine"><button class="${e.status==="open"?"primary":"secondary"}" id="eSt">${e.status==="open"?"Mark DONE":e.status==="done"?"Reopen":"Track as open"}</button></div>
     ${e.mine?`<div class="mine"><button class="secondary" id="eEdit">Edit</button><button class="secondary" id="eDel">Delete</button></div>`:""}
